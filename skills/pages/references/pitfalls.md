@@ -15,6 +15,18 @@
   (`~/Library/Mobile Documents/com~apple~Pages/Documents`) as `Untitled N.pages`, even
   if you close with saving no. List that folder before and after any job that creates
   documents, and move only the files you created to the Trash.
+- **Right-to-left lines: punctuation at the end of English text lands on the wrong side
+  when a script inserts it.** In a Hebrew-first glossary line (`Hebrew  – English`, RTL
+  paragraph), a trailing `!`, `?`, `.` etc. after the English words displayed *before* them
+  ("!wait") when written with `text replace` / `replace-many`. The same plain character
+  typed by the user in Pages displayed correctly ("wait!"): the text is identical, so the
+  difference is formatting Pages attaches to typed text, which script-inserted text lacks
+  (tested: re-inserting the identical `!` by script reproduced the fault; adding U+200E
+  after it did not help, because Pages dropped the mark). So: do not script trailing
+  punctuation into English text inside RTL paragraphs. Reword so none is needed (for
+  example "go (command)"), or ask the user to type it, and check any such line in an
+  exported PDF (`export pdf`, then `pdftotext -layout`) rather than trusting `read-file`,
+  which shows the logical order only.
 - **Pages renames unsaved documents from their content** (a new document containing
   "The cat sat on the mat" became "Cat on Mat"), so targeting an unsaved document by
   name breaks mid-job. Use `front document`, or save it first and use its file name.

@@ -47,8 +47,8 @@ once, from the repository root: `ln -s "$PWD/skills/pages" ~/.claude/skills/page
 
 Global flags (`--json`, `--document NAME`) go *before* the subcommand. Use `--help` on any
 group (`document`, `text`, `table`, `media`, `export`, `template`, `session`) rather than
-guessing flags. Commands marked **(new)** below (`text find/replace/replace-word/
-replace-char/delete-range`, `document read-file`, `document save --reopen`) exist only in
+guessing flags. Commands marked **(new)** below (`text find/replace/replace-many/
+replace-word/replace-char/delete-range`, `document read-file`, `document save --reopen`) exist only in
 this fork, not in the original marcelrgberger/pages-cli. Check that `pages-cli text --help`
 lists `find` before relying on them.
 
@@ -96,6 +96,7 @@ pages-cli text add-paragraph "Heading" --size 24 --bold
 pages-cli text set "Replace entire body"      # resets paragraph styles: not for edits
 pages-cli --json text find "phrase" --ignore-case                  # (new)
 pages-cli text replace "old" "new" --paragraph 3 --occurrence 1    # (new) keeps styles
+pages-cli text replace-many edits.json                             # (new) many edits, one pass: use for >3 edits
 pages-cli text replace-word 3 2 "new"                              # (new)
 pages-cli text replace-char 3 14 ","                               # (new)
 pages-cli text delete-range 3 10 20                                # (new) inclusive

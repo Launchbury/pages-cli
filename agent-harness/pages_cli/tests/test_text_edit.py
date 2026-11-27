@@ -115,16 +115,17 @@ class TestApplyOps:
 
 
 class TestSpanSteps:
-    def test_deletes_trailing_characters_last_to_first_then_sets_first(self):
+    def test_deletes_trailing_characters_as_one_range_then_sets_first(self):
         steps = T._span_steps(2, 5, 8, 'say "hi"')
-        assert steps == [(2, 8, ""), (2, 7, ""), (2, 6, ""), (2, 5, 'say "hi"')]
+        assert steps == [(2, 6, 8, None), (2, 5, 5, 'say "hi"')]
 
-    def test_single_character_has_no_deletions(self):
-        assert T._span_steps(1, 3, 3, "x") == [(1, 3, "x")]
+    def test_single_character_has_no_deletion(self):
+        assert T._span_steps(1, 3, 3, "x") == [(1, 3, 3, "x")]
 
     def test_script_escapes_text_and_targets_one_document(self):
-        script = T._steps_script([(2, 5, 'say "hi"')], 'document "Draft"')
+        script = T._steps_script([(2, 6, 8, None), (2, 5, 5, 'say "hi"')], 'document "Draft"')
         assert 'set d to document "Draft"' in script
+        assert 'delete (characters 6 thru 8 of paragraph 2 of body text of d)' in script
         assert 'set character 5 of paragraph 2 of body text of d to "say \\"hi\\""' in script
 
 
@@ -158,11 +159,11 @@ class TestEditSpans:
         with patch("pages_cli.core.text._run_applescript", fake), \
              patch.object(T, "_MAX_STEPS_PER_SCRIPT", 3):
             T._edit_spans(["aaaa", "bbbb"], [(1, 1, 4, "Z"), (2, 1, 4, "Y")], None)
-        assert len(fake.edit_scripts) == 3
+        assert len(fake.edit_scripts) == 2
         order = [int(m) for script in fake.edit_scripts
                  for m in __import__("re").findall(r"of paragraph (\d) of body", script)]
-        assert order == [2, 2, 2, 2, 1, 1, 1, 1]
-        assert all(script.count("set character") <= 3 for script in fake.edit_scripts)
+        assert order == [2, 2, 1, 1]
+        assert all(len(script.splitlines()) - 5 <= 3 for script in fake.edit_scripts)
 
     def test_batch_failure_reports_partial_edit_and_the_backup(self):
         calls = []
@@ -180,12 +181,58 @@ class TestEditSpans:
             with pytest.raises(RuntimeError) as err:
                 T._edit_spans(["aaaa", "bbbb"], [(1, 1, 4, "Z"), (2, 1, 4, "Y")], None)
         message = str(err.value)
-        assert "part-way: 3 of 8" in message
+        assert "part-way: 3 of 4" in message
         assert "backup copy" in message and "timed out" in message
 
     def test_carriage_return_rejected(self):
         with pytest.raises(ValueError):
             T._edit_spans(["abc"], [(1, 1, 1, "a\rb")], None)
+
+
+class TestReplaceMany:
+    def test_many_edits_use_one_script_and_one_verification(self):
+        fake = FakePages(["cat dog cat", "dog"], after=["bird fox bird", "fox"])
+        with patch("pages_cli.core.text._run_applescript", fake):
+            result = T.replace_many([
+                {"old": "cat", "new": "bird"},
+                {"old": "dog", "new": "fox"},
+            ])
+        assert result.pop("_after") == ["bird fox bird", "fox"]
+        assert result == {"edits": 2, "replaced": 4, "paragraphs": [1, 2]}
+        assert len(fake.edit_scripts) == 1
+
+    def test_paragraph_and_occurrence_scope(self):
+        fake = FakePages(["cat cat", "cat"], after=["cat X", "cat"])
+        with patch("pages_cli.core.text._run_applescript", fake):
+            result = T.replace_many([{"old": "cat", "new": "X", "paragraph": 1, "occurrence": 2}])
+        assert result["replaced"] == 1
+
+    def test_edits_see_the_original_text_not_each_others_output(self):
+        fake = FakePages(["a b"], after=["b c"])
+        with patch("pages_cli.core.text._run_applescript", fake):
+            T.replace_many([{"old": "a", "new": "b"}, {"old": "b", "new": "c"}])
+        # 'b' is matched at its original position only, so the first edit's output is untouched.
+
+    def test_missing_match_changes_nothing(self):
+        fake = FakePages(["cat"])
+        with patch("pages_cli.core.text._run_applescript", fake):
+            with pytest.raises(ValueError, match="Edit 2.*no matches"):
+                T.replace_many([{"old": "cat", "new": "x"}, {"old": "zzz", "new": "y"}])
+        assert fake.edit_scripts == []
+
+    def test_overlapping_edits_rejected_before_touching_pages(self):
+        fake = FakePages(["abcdef"])
+        with patch("pages_cli.core.text._run_applescript", fake):
+            with pytest.raises(ValueError, match="overlap"):
+                T.replace_many([{"old": "abc", "new": "x"}, {"old": "cde", "new": "y"}])
+        assert fake.edit_scripts == []
+
+    def test_empty_list_and_malformed_edit_rejected(self):
+        with pytest.raises(ValueError):
+            T.replace_many([])
+        with patch("pages_cli.core.text._run_applescript", FakePages(["x"])):
+            with pytest.raises(ValueError, match="'old' and 'new'"):
+                T.replace_many([{"old": "x"}])
 
 
 class TestReplaceText:

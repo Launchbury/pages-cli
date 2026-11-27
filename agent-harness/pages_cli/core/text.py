@@ -307,10 +307,13 @@ def _apply_ops(paragraphs: list[str], ops: list[tuple[int, int, int, str]]) -> l
     return result
 
 
-# Each character assignment is one Apple event of roughly 20 ms, and every
-# osascript call is killed after 30 s. A bulk edit is therefore sent in batches
-# of this many assignments (about 12 s each) rather than as one long script.
-_MAX_STEPS_PER_SCRIPT = 600
+# Each Apple event takes roughly 10-30 ms on a document opened from a private
+# folder, and much longer (~170 ms) on one open on screen in an iCloud-synced
+# folder; every osascript call is killed after 30 s. A span is edited with two
+# events (delete its trailing characters as one range, then set its first
+# character to the replacement), not one per character, and scripts are sent
+# in batches of this many events.
+_MAX_STEPS_PER_SCRIPT = 300
 
 _AUTOSAVE_WARNING = (
     "Pages autosaves open documents into their file within about 30 seconds, and "
@@ -319,23 +322,37 @@ _AUTOSAVE_WARNING = (
 )
 
 
-def _span_steps(number: int, start: int, end: int, new: str) -> list[tuple[int, int, str]]:
-    """Character assignments for one span: trailing characters last to first, then the first."""
-    steps = [(number, k, "") for k in range(end, start, -1)]
-    steps.append((number, start, new))
+def _span_steps(number: int, start: int, end: int, new: str) -> list[tuple]:
+    """Events for one span: delete characters start+1..end as one range, then set the first.
+
+    A step is (paragraph, first, last, text): ``text`` None deletes characters
+    first..last; otherwise character ``first`` is set to ``text``. Deleting a
+    range and setting one character both keep the surrounding styles (checked
+    26 Nov 2026 inside and across an italic run).
+    """
+    steps: list[tuple] = []
+    if end > start:
+        steps.append((number, start + 1, end, None))
+    steps.append((number, start, start, new))
     return steps
 
 
-def _steps_script(steps: list[tuple[int, int, str]], target: str) -> str:
-    lines = "\n".join(
-        f'    set character {k} of paragraph {number} of body text of d to "{_esc(text)}"'
-        for number, k, text in steps
-    )
+def _steps_script(steps: list[tuple], target: str) -> str:
+    lines = []
+    for number, first, last, text in steps:
+        if text is None:
+            lines.append(
+                f'    delete (characters {first} thru {last} of paragraph {number} of body text of d)'
+            )
+        else:
+            lines.append(
+                f'    set character {first} of paragraph {number} of body text of d to "{_esc(text)}"'
+            )
     return (
         f'tell application "Pages"\n'
         f'  set d to {target}\n'
         f'  tell d\n'
-        f'{lines}\n'
+        + "\n".join(lines) + "\n"
         f'  end tell\n'
         f'end tell'
     )
@@ -374,8 +391,8 @@ def _edit_spans(
             _run_applescript(_steps_script(batch, target))
         except RuntimeError as exc:
             raise RuntimeError(
-                f"Edit stopped part-way: {first} of {len(steps)} character "
-                f"assignments were applied, so the document is partly edited. "
+                f"Edit stopped part-way: {first} of {len(steps)} edit "
+                f"steps were applied, so the document is partly edited. "
                 f"{_AUTOSAVE_WARNING} Cause: {exc}"
             ) from None
 
@@ -421,6 +438,57 @@ def replace_text(
     return {
         "replaced": len(ops),
         "paragraphs": sorted({m["paragraph"] for m in matches}),
+    }
+
+
+def replace_many(edits: list[dict], document: str | None = None) -> dict:
+    """Apply several replacements in one script with a single verification.
+
+    Each edit is a dict with ``old`` and ``new`` and optionally ``paragraph``
+    (1-based), ``occurrence`` (1-based, among the matches in scope) and
+    ``ignore_case``, with the same meaning as in replace_text. Every edit is
+    matched against the document as it is *before* any edit, so edits never
+    see each other's output. All edits are checked first: if one has no match,
+    is out of range, or overlaps another, nothing is changed. Nothing is saved.
+
+    This costs one read, one script run and one verification however many edits
+    there are, where repeated replace_text calls each re-read and re-verify the
+    whole document.
+    """
+    if not edits:
+        raise ValueError("No edits given.")
+    paragraphs = get_paragraphs(document)
+    ops: list[tuple[int, int, int, str]] = []
+    for number, edit in enumerate(edits, start=1):
+        if "old" not in edit or "new" not in edit:
+            raise ValueError(f"Edit {number}: each edit needs 'old' and 'new'.")
+        old, new = edit["old"], edit["new"]
+        matches = find_in_paragraphs(
+            paragraphs, old, edit.get("paragraph"), edit.get("ignore_case", False)
+        )
+        occurrence = edit.get("occurrence")
+        if occurrence is not None:
+            if not 1 <= occurrence <= len(matches):
+                raise ValueError(
+                    f"Edit {number}: occurrence {occurrence} out of range "
+                    f"({len(matches)} found for {old!r})."
+                )
+            matches = [matches[occurrence - 1]]
+        if not matches:
+            raise ValueError(f"Edit {number}: no matches for {old!r}; nothing changed.")
+        ops.extend((m["paragraph"], m["start"], m["end"], new) for m in matches)
+    ordered = sorted(ops)
+    for (p1, _, e1, _), (p2, s2, _, _) in zip(ordered, ordered[1:]):
+        if p1 == p2 and s2 <= e1:
+            raise ValueError(
+                f"Two edits overlap in paragraph {p1}; nothing changed."
+            )
+    after = _edit_spans(paragraphs, ops, document)
+    return {
+        "edits": len(edits),
+        "replaced": len(ops),
+        "paragraphs": sorted({op[0] for op in ops}),
+        "_after": after,
     }
 
 

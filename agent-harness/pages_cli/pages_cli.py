@@ -539,22 +539,88 @@ def text_find(ctx, phrase, para_index, ignore_case):
 @click.option("--occurrence", type=int, default=None,
               help="Replace only the Nth match (1-based) instead of all.")
 @click.option("--ignore-case", is_flag=True, default=False)
+@click.option("--file", "file_path", type=click.Path(exists=True), default=None,
+              help="Edit this .pages file (default: the --document's file, if saved).")
+@click.option("--in-place", is_flag=True, default=False,
+              help="Edit the open document directly instead of a copy (slow on open or iCloud files).")
+@click.option("--backup-dir", type=click.Path(), default=None,
+              help="Where to keep the original when editing via a copy.")
+@click.option("--reopen", is_flag=True, default=False,
+              help="Reopen the document afterwards (default: leave it closed and Pages hidden).")
 @click.pass_context
-def text_replace(ctx, old, new, para_index, occurrence, ignore_case):
-    """Replace OLD with NEW, keeping each paragraph's style. Pages autosaves the open document."""
-    from pages_cli.core.text import replace_text
+def text_replace(ctx, old, new, para_index, occurrence, ignore_case, file_path, in_place, backup_dir, reopen):
+    """Replace OLD with NEW, keeping each paragraph's style.
+
+    A saved document is edited on a hidden copy that is checked and then swapped
+    in, so a failure never leaves it half-edited; use --in-place to edit the open
+    document directly (Pages autosaves it).
+    """
+    edit = {"old": old, "new": new, "ignore_case": ignore_case}
+    if para_index is not None:
+        edit["paragraph"] = para_index
+    if occurrence is not None:
+        edit["occurrence"] = occurrence
+    _run_edits(ctx, [edit], file_path, in_place, backup_dir, reopen)
+
+
+def _run_edits(ctx, edits, file_path, in_place, backup_dir, reopen):
+    """Run replace_many edits via a copy of the saved file, or in place."""
+    from pages_cli.core.text import replace_many
+    from pages_cli.core.safe_edit import replace_many_via_copy, document_path
     doc = _get_doc(ctx)
-    result, err = _safe_run(
-        replace_text, old, new, paragraph=para_index, occurrence=occurrence,
-        ignore_case=ignore_case, document=doc,
-    )
+    path = None
+    if not in_place:
+        path = file_path or document_path(doc)
+    if path:
+        result, err = _safe_run(replace_many_via_copy, path, edits, backup_dir=backup_dir, reopen=reopen)
+        if err:
+            _output(ctx, {"error": f"Failed to replace text (the original file was not changed): {err}"})
+            return
+        _output(ctx, {"message": (
+            f"Applied {result['edits']} edit(s), {result['replaced']} replacement(s) "
+            f"in {result['seconds']} s, checked and saved. Original kept at {result['backup']}."
+            + (" Reopened the document." if result["reopened"] else " The document is closed.")
+        ), **result})
+        return
+    result, err = _safe_run(replace_many, edits, document=doc)
     if err:
         _output(ctx, {"error": f"Failed to replace text: {err}"})
         return
-    if result["replaced"] == 0:
-        _output(ctx, {"error": f"No matches for {old!r}; nothing changed."})
+    result.pop("_after", None)
+    _output(ctx, {"message": f"Applied {result['edits']} edit(s), {result['replaced']} replacement(s) in place. pages-cli did not save, but Pages autosaves open documents.", **result})
+
+
+@text.command("replace-many")
+@click.argument("edits_file", type=click.File("r", encoding="utf-8"))
+@click.option("--file", "file_path", type=click.Path(exists=True), default=None,
+              help="Edit this .pages file (default: the --document's file, if saved).")
+@click.option("--in-place", is_flag=True, default=False,
+              help="Edit the open document directly instead of a copy (slow on open or iCloud files).")
+@click.option("--backup-dir", type=click.Path(), default=None,
+              help="Where to keep the original when editing via a copy.")
+@click.option("--reopen", is_flag=True, default=False,
+              help="Reopen the document afterwards (default: leave it closed and Pages hidden).")
+@click.pass_context
+def text_replace_many(ctx, edits_file, file_path, in_place, backup_dir, reopen):
+    """Apply many replacements in one pass. EDITS_FILE is a JSON file (or - for stdin).
+
+    The JSON is a list of objects with "old" and "new" and optionally "paragraph",
+    "occurrence" and "ignore_case", meaning the same as in `text replace`. Every edit
+    is matched against the document as it is before any edit and all edits are
+    checked before anything changes. A saved document is edited on a hidden copy,
+    checked in Pages and on disk, and only then swapped in, so a failure never
+    leaves it half-edited. Use --in-place to edit the open document directly.
+    """
+    import json
+    try:
+        edits = json.load(edits_file)
+    except ValueError as exc:
+        _output(ctx, {"error": f"Edits file is not valid JSON: {exc}"})
         return
-    _output(ctx, {"message": f"Replaced {result['replaced']} occurrence(s). pages-cli did not save, but Pages autosaves open documents.", **result})
+    if not isinstance(edits, list) or not all(isinstance(e, dict) for e in edits):
+        _output(ctx, {"error": "Edits file must be a JSON list of objects."})
+        return
+    _run_edits(ctx, edits, file_path, in_place, backup_dir, reopen)
 
 
 @text.command("replace-word")
